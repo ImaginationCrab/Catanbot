@@ -121,8 +121,7 @@ class HandTracker:
 
     def observe_resource_loss(self, player_color: int, resource: int, amount: int = 1):
         """Player loses resources from building, bank trade, etc."""
-        for particle in self.particles:
-            particle.hands[player_color].remove(resource, amount)
+        self._remove_and_prune(player_color, resource, amount)
 
     def observe_set_hand(self, player_color: int, resource_cards: list[int]):
         """Directly set a player's hand (used when we have full info, e.g. from game state)."""
@@ -138,23 +137,41 @@ class HandTracker:
         player_b: int, gives_b: dict[int, int],
     ):
         """A trade between two players — fully public."""
+        # Prune particles inconsistent with what each side gives.
+        # Apply both sides atomically per particle.
+        feasible = []
         for particle in self.particles:
-            for res, amt in gives_a.items():
-                particle.hands[player_a].remove(res, amt)
-                particle.hands[player_b].add(res, amt)
-            for res, amt in gives_b.items():
-                particle.hands[player_b].remove(res, amt)
-                particle.hands[player_a].add(res, amt)
+            hand_a = particle.hands[player_a]
+            hand_b = particle.hands[player_b]
+            if (all(hand_a.resource_counts.get(r, 0) >= amt for r, amt in gives_a.items()) and
+                    all(hand_b.resource_counts.get(r, 0) >= amt for r, amt in gives_b.items())):
+                for res, amt in gives_a.items():
+                    hand_a.remove(res, amt)
+                    hand_b.add(res, amt)
+                for res, amt in gives_b.items():
+                    hand_b.remove(res, amt)
+                    hand_a.add(res, amt)
+                feasible.append(particle)
+        if feasible:
+            self.particles = feasible
+        else:
+            # Fallback: apply with clamping (state is genuinely inconsistent)
+            for particle in self.particles:
+                for res, amt in gives_a.items():
+                    particle.hands[player_a].remove(res, amt)
+                    particle.hands[player_b].add(res, amt)
+                for res, amt in gives_b.items():
+                    particle.hands[player_b].remove(res, amt)
+                    particle.hands[player_a].add(res, amt)
 
     def observe_bank_trade(
         self, player_color: int, gives: dict[int, int], receives: dict[int, int]
     ):
         """Player trades with the bank — fully public."""
-        for particle in self.particles:
-            for res, amt in gives.items():
-                particle.hands[player_color].remove(res, amt)
-            for res, amt in receives.items():
-                particle.hands[player_color].add(res, amt)
+        for res, amt in gives.items():
+            self._remove_and_prune(player_color, res, amt)
+        for res, amt in receives.items():
+            self.observe_resource_gain(player_color, res, amt)
 
     def observe_monopoly(self, player_color: int, resource: int, total_gained: int):
         """Monopoly card played — all of one resource type goes to player.
@@ -168,9 +185,8 @@ class HandTracker:
 
     def observe_discard(self, player_color: int, discarded: dict[int, int]):
         """Player discards on a 7 — public if the cards are shown."""
-        for particle in self.particles:
-            for res, amt in discarded.items():
-                particle.hands[player_color].remove(res, amt)
+        for res, amt in discarded.items():
+            self._remove_and_prune(player_color, res, amt)
 
     # ─── The key uncertainty event ───
 
@@ -187,10 +203,10 @@ class HandTracker:
         If the observer is neither, stolen_resource is None and we branch.
         """
         if stolen_resource is not None:
-            # Observer was involved — deterministic update
-            for particle in self.particles:
-                particle.hands[victim_color].remove(stolen_resource, 1)
-                particle.hands[thief_color].add(stolen_resource, 1)
+            # Observer was involved — deterministic update; prune particles
+            # where the victim couldn't have had that resource.
+            self._remove_and_prune(victim_color, stolen_resource, 1)
+            self.observe_resource_gain(thief_color, stolen_resource, 1)
             return
 
         # Observer was NOT involved — branch on all possible stolen cards
@@ -219,6 +235,30 @@ class HandTracker:
         self._prune_and_resample()
 
     # ─── Pruning and consistency ───
+
+    def _remove_and_prune(self, player_color: int, resource: int, amount: int):
+        """
+        Remove `amount` of `resource` from `player_color` in all particles,
+        discarding any particle where the player didn't have enough.
+
+        This is the core correctness guarantee: after any fully-observable
+        resource-loss event (building, discard, bank trade), particles that
+        contradict the observation are eliminated rather than silently clamped.
+        """
+        feasible = [
+            p for p in self.particles
+            if p.hands[player_color].resource_counts.get(resource, 0) >= amount
+        ]
+        if feasible:
+            for p in feasible:
+                p.hands[player_color].remove(resource, amount)
+            self.particles = feasible
+        else:
+            # Fallback: all particles are inconsistent (should not happen in
+            # normal play — means an event was missed or misrecorded).
+            # Apply with clamping rather than losing all state.
+            for p in self.particles:
+                p.hands[player_color].remove(resource, amount)
 
     def prune_inconsistent(self, player_color: int, known_min: dict[int, int]):
         """

@@ -273,8 +273,6 @@ def extract_training_data(
     encoder = TradeEncoder()
     args_list = [(f, encoder) for f in files]
 
-    accept_path = os.path.join(output_dir, 'acceptance_data.npz')
-    proposal_path = os.path.join(output_dir, 'proposal_data.npz')
 
     tmp_dir = os.path.join(output_dir, '_tmp_chunks')
     os.makedirs(tmp_dir, exist_ok=True)
@@ -334,45 +332,22 @@ def extract_training_data(
 
     save_batch()
 
-    print(f"\n  Merging {chunk_idx} chunks...")
-
-    def merge_chunks(chunk_files, out_path, label):
-        """Merge chunk files into one npz by streaming — never loads all at once."""
-        if not chunk_files:
-            print(f"  ⚠ No {label} samples extracted")
-            return
-        # Count total rows first
-        total_rows = sum(np.load(f)['features'].shape[0] for f in chunk_files)
-        first = np.load(chunk_files[0])
-        n_feat = first['features'].shape[1]
-        # Allocate output arrays
-        X_out = np.empty((total_rows, n_feat), dtype=np.float32)
-        y_out = np.empty(total_rows, dtype=np.float32)
-        idx = 0
-        for f in chunk_files:
-            d = np.load(f)
-            n = d['features'].shape[0]
-            X_out[idx:idx+n] = d['features']
-            y_out[idx:idx+n] = d['labels']
-            idx += n
-        np.savez_compressed(out_path, features=X_out, labels=y_out)
-        if label == 'acceptance':
-            print(f"  Acceptance data: {total_rows} samples, accept rate: {y_out.mean()*100:.1f}%")
-            print(f"  Feature dim: {n_feat}")
-        else:
-            print(f"  Proposal data: {total_rows} samples, trade rate: {y_out.mean()*100:.1f}%")
-        del X_out, y_out
-
+    # Report chunk counts and sample totals — no merge needed.
+    # The train phase reads chunks directly, one at a time.
     accept_files = sorted(glob.glob(os.path.join(tmp_dir, 'accept_*.npz')))
-    merge_chunks(accept_files, accept_path, 'acceptance')
-
     proposal_files = sorted(glob.glob(os.path.join(tmp_dir, 'proposal_*.npz')))
-    merge_chunks(proposal_files, proposal_path, 'proposal')
 
-    import shutil
-    shutil.rmtree(tmp_dir, ignore_errors=True)
+    if accept_files:
+        total_accept = sum(np.load(f, mmap_mode='r')['labels'].shape[0] for f in accept_files)
+        rate = float(np.concatenate([np.load(f, mmap_mode='r')['labels'] for f in accept_files[:5]]).mean()) * 100
+        n_feat = np.load(accept_files[0], mmap_mode='r')['features'].shape[1]
+        print(f"\n  Acceptance chunks: {len(accept_files)}, ~{total_accept} samples, feature dim: {n_feat}")
+        print(f"  Accept rate (first 5 chunks): {rate:.1f}%")
+    if proposal_files:
+        total_proposal = sum(np.load(f, mmap_mode='r')['labels'].shape[0] for f in proposal_files)
+        print(f"  Proposal chunks:   {len(proposal_files)}, ~{total_proposal} samples")
 
-    print(f"\n  Saved to {output_dir}/")
+    print(f"\n  Chunk files in {tmp_dir}/ — ready for training phase.")
     return output_dir
 
 
@@ -380,52 +355,155 @@ def extract_training_data(
 # Phase 3: TRAIN
 # ═══════════════════════════════════════════════
 
+def _train_one_epoch_from_chunks(
+    chunk_files: list,
+    model,
+    optimizer,
+    criterion,
+    device: str,
+    batch_size: int,
+    val_chunk_set: set,
+) -> tuple[float, float, list, list]:
+    """Train one epoch streaming chunks from disk. Never loads the full dataset into RAM."""
+    import random as _rng
+
+    train_files = [f for f in chunk_files if f not in val_chunk_set]
+    val_files   = [f for f in chunk_files if f in val_chunk_set]
+    _rng.shuffle(train_files)
+
+    model.train()
+    train_loss, train_n = 0.0, 0
+    for cf in train_files:
+        d = np.load(cf)
+        X = torch.tensor(d['features'], dtype=torch.float32)
+        y = torch.tensor(d['labels'],   dtype=torch.float32)
+        perm = torch.randperm(len(y))
+        X, y = X[perm], y[perm]
+        for i in range(0, len(y), batch_size):
+            xb = X[i:i+batch_size].to(device)
+            yb = y[i:i+batch_size].to(device)
+            pred = model(xb)
+            loss = criterion(pred, yb)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            train_loss += loss.item() * len(yb)
+            train_n += len(yb)
+
+    model.eval()
+    val_loss, val_n = 0.0, 0
+    all_preds, all_labels = [], []
+    with torch.no_grad():
+        for cf in val_files:
+            d = np.load(cf)
+            X = torch.tensor(d['features'], dtype=torch.float32)
+            y = torch.tensor(d['labels'],   dtype=torch.float32)
+            for i in range(0, len(y), batch_size):
+                xb = X[i:i+batch_size].to(device)
+                yb = y[i:i+batch_size].to(device)
+                pred = model(xb)
+                val_loss += criterion(pred, yb).item() * len(yb)
+                val_n += len(yb)
+                all_preds.extend(pred.cpu().tolist())
+                all_labels.extend(yb.cpu().tolist())
+
+    return (
+        train_loss / max(train_n, 1),
+        val_loss / max(val_n, 1),
+        all_preds,
+        all_labels,
+    )
+
+
 def train_models(
     data_dir: str = 'trade_data',
     model_dir: str = 'trade_models',
     epochs: int = 50,
     device: str = 'cpu',
+    batch_size: int = 4096,
+    val_chunks: int = 15,
 ):
+    """Train both trade models directly from per-chunk .npz files.
+
+    Streams one chunk at a time — never materialises the full dataset in RAM.
+    val_chunks: how many chunks to hold out for validation.
+    """
     print("\n" + "="*60)
     print("PHASE 3: Model Training")
     print("="*60)
 
     os.makedirs(model_dir, exist_ok=True)
+    tmp_dir = os.path.join(data_dir, '_tmp_chunks')
 
-    accept_path = os.path.join(data_dir, 'acceptance_data.npz')
-    if os.path.exists(accept_path):
-        print("\nTraining acceptance model...")
-        # Use mmap streaming — never loads full dataset into RAM
-        meta = np.load(accept_path, mmap_mode='r')
-        n, d = meta['features'].shape
-        rate = float(meta['labels'].mean()) * 100
-        print(f"  Data: {n} samples, {d} features")
-        print(f"  Accept rate: {rate:.1f}%")
-        model, history = train_acceptance_model(
-            features=None, labels=None, epochs=epochs, device=device, npz_path=accept_path
-        )
+    import multiprocessing
+    torch.set_num_threads(multiprocessing.cpu_count())
+    torch.set_num_interop_threads(max(1, multiprocessing.cpu_count() // 2))
+
+    # ── Acceptance model ──
+    accept_files = sorted(glob.glob(os.path.join(tmp_dir, 'accept_*.npz')))
+    if accept_files:
+        print(f"\nTraining acceptance model on {len(accept_files)} chunks...")
+        first = np.load(accept_files[0])
+        input_dim = first['features'].shape[1]
+        total_samples = sum(np.load(f, mmap_mode='r')['labels'].shape[0] for f in accept_files)
+        print(f"  ~{total_samples} samples, {input_dim} features")
+
+        val_set = set(accept_files[-val_chunks:])
+        model = TradeAcceptanceModel(input_dim).to(device)
+        criterion = torch.nn.BCELoss()
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+        history = {'train_loss': [], 'val_loss': [], 'val_acc': []}
+
+        for epoch in range(epochs):
+            tl, vl, preds, labels = _train_one_epoch_from_chunks(
+                accept_files, model, optimizer, criterion, device, batch_size, val_set
+            )
+            acc = sum(int(p > 0.5) == int(l) for p, l in zip(preds, labels)) / max(len(labels), 1)
+            history['train_loss'].append(tl)
+            history['val_loss'].append(vl)
+            history['val_acc'].append(acc)
+            scheduler.step()
+            print(f'  Epoch {epoch+1}/{epochs} — train: {tl:.4f}, val: {vl:.4f}, acc: {acc:.4f}',
+                  flush=True)
+
         torch.save(model.state_dict(), os.path.join(model_dir, 'acceptance_model.pt'))
-        np.savez(os.path.join(model_dir, 'acceptance_history.npz'), **{
-            k: np.array(v) for k, v in history.items()
-        })
+        np.savez(os.path.join(model_dir, 'acceptance_history.npz'),
+                 **{k: np.array(v) for k, v in history.items()})
         print(f"  Final val_acc: {history['val_acc'][-1]:.4f}")
         print(f"  Saved to {model_dir}/acceptance_model.pt")
     else:
-        print(f"  ⚠ No acceptance data found at {accept_path}")
+        print(f"  ⚠ No acceptance chunks in {tmp_dir}/")
 
-    proposal_path = os.path.join(data_dir, 'proposal_data.npz')
-    if os.path.exists(proposal_path):
-        print("\nTraining proposal policy...")
-        meta = np.load(proposal_path, mmap_mode='r')
-        n, d = meta['features'].shape
-        print(f"  Data: {n} samples, {d} features")
-        model, history = train_proposal_policy(
-            features=None, labels=None, epochs=epochs, device=device, npz_path=proposal_path
-        )
+    # ── Proposal policy ──
+    proposal_files = sorted(glob.glob(os.path.join(tmp_dir, 'proposal_*.npz')))
+    if proposal_files:
+        print(f"\nTraining proposal policy on {len(proposal_files)} chunks...")
+        first = np.load(proposal_files[0])
+        input_dim = first['features'].shape[1]
+        total_samples = sum(np.load(f, mmap_mode='r')['labels'].shape[0] for f in proposal_files)
+        print(f"  ~{total_samples} samples, {input_dim} features")
+
+        val_set = set(proposal_files[-val_chunks:])
+        model = TradeProposalPolicy(input_dim).to(device)
+        criterion = torch.nn.BCEWithLogitsLoss()
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+        history = {'train_loss': [], 'val_loss': []}
+
+        for epoch in range(epochs):
+            tl, vl, _, _ = _train_one_epoch_from_chunks(
+                proposal_files, model, optimizer, criterion, device, batch_size, val_set
+            )
+            history['train_loss'].append(tl)
+            history['val_loss'].append(vl)
+            scheduler.step()
+            print(f'  Epoch {epoch+1}/{epochs} — train: {tl:.4f}, val: {vl:.4f}', flush=True)
+
         torch.save(model.state_dict(), os.path.join(model_dir, 'proposal_policy.pt'))
         print(f"  Saved to {model_dir}/proposal_policy.pt")
     else:
-        print(f"  ⚠ No proposal data found at {proposal_path}")
+        print(f"  ⚠ No proposal chunks in {tmp_dir}/")
 
 
 # ═══════════════════════════════════════════════

@@ -132,10 +132,18 @@ def _make_sample(encoder, state, color, replay, total_turns, w_o, w_p, w_e):
             'current_vp': li['current_vp'], 'vp_lead': li['vp_lead']}
 
 def _gen_turn(replay, min_turn, perspective, total_turns, w_o, w_p, w_e):
+    # Apply events incrementally (O(n) total) instead of replaying from scratch
+    # at each turn boundary (O(n²)). Critical for large or malformed games.
     enc = StateEncoder()
+    state = replay.base_state.copy()
+    prev_idx = 0
     for ti in range(1, len(replay._turn_boundaries)):
-        state = replay.replay_to_turn(ti)
-        if state.current_turn < min_turn: continue
+        event_idx = replay._turn_boundaries[ti]
+        for ei in range(prev_idx, min(event_idx, len(replay.events))):
+            state.apply_event(replay.events[ei])
+        prev_idx = event_idx
+        if state.current_turn < min_turn:
+            continue
         for c in _colors_for(state, perspective, replay.winner_color):
             yield _make_sample(enc, state, c, replay, total_turns, w_o, w_p, w_e)
 
@@ -312,9 +320,10 @@ def build_dataset(
 
     try:
         if workers > 1:
-            with Pool(workers) as pool:
+            pool = Pool(workers)
+            try:
                 for i, result in enumerate(pool.imap_unordered(
-                        process_single_game, work_items, chunksize=16)):
+                        process_single_game, work_items, chunksize=1)):
                     _handle(result)
                     if (i+1) % 500 == 0 or cap_hit:
                         el = time.time() - start
@@ -326,7 +335,14 @@ def build_dataset(
                         writer.flush()
                     if cap_hit:
                         print(f"\n  ⚠ Cap reached ({sample_cap:,}). Stopping.")
-                        pool.terminate(); break
+                        break
+            finally:
+                try:
+                    pool.terminate()
+                except Exception:
+                    pass
+                # Don't join — workers may be mid-game on Windows and hang.
+                # terminate() already sent kill signals; skipping join is safe here.
         else:
             for i, item in enumerate(work_items):
                 _handle(process_single_game(item))

@@ -97,9 +97,9 @@ class StateEvaluator:
         tensor = torch.from_numpy(features).to(self.device)
 
         with torch.no_grad():
-            value, _aux, _win = self.model(tensor)
+            _value, _aux, win_logit = self.model(tensor)
 
-        return value.squeeze(-1).cpu().numpy().tolist()
+        return torch.sigmoid(win_logit).squeeze(-1).cpu().numpy().tolist()
 
     def evaluate_fast(self, state: CatanState, color: int) -> float:
         """
@@ -115,8 +115,8 @@ class StateEvaluator:
         features = self.encoder.encode_flat(state, perspective_color=color)
         tensor = torch.from_numpy(features.astype(np.float32)).unsqueeze(0).to(self.device)
         with torch.no_grad():
-            value, _aux, _win = self.model(tensor)
-        return float(value.squeeze())
+            _value, _aux, win_logit = self.model(tensor)
+        return float(torch.sigmoid(win_logit).squeeze())
 
     def _heuristic_evaluate(self, state: CatanState, color: int) -> float:
         """

@@ -1,0 +1,5 @@
+{
+  "n_samples": 1961530,
+  "feature_dim": 1363,
+  "load_example": "features = np.memmap('features.npy', dtype='float32', mode='r', shape=(1961530, 1363))\nlabels = np.memmap('labels.npy', dtype='float32', mode='r', shape=(1961530,))"
+}

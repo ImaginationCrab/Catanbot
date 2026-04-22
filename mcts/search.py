@@ -58,15 +58,17 @@ import numpy as np
 
 from data.state import CatanState
 from mcts.actions import Action, PassTurn
+from mcts.action_heuristic import ActionHeuristic
 from mcts.evaluator import StateEvaluator
 from mcts.move_generator import get_legal_actions
 from mcts.state_transition import apply_action
+from trade_mcts.hand_tracker import HandTracker
 
 
 # How many candidate actions we evaluate per opponent when simulating their
-# turn.  Capped to keep opponent simulation cheap (heuristic is fast but
-# enumerating 20+ actions × 3 opponents × 800 iterations still adds up).
-_MAX_OPP_CANDIDATES = 8
+# turn.  At 15 we cover virtually all realistic build/play options without
+# burning appreciable CPU (the heuristic is fast).
+_MAX_OPP_CANDIDATES = 15
 
 
 # ─── Tree node ────────────────────────────────────────────────────────────────
@@ -131,6 +133,7 @@ class CatanMCTS:
         dev_card_played_this_turn: bool = False,
         dirichlet_alpha: float = 0.3,
         dirichlet_weight: float = 0.25,
+        hand_tracker: Optional[HandTracker] = None,
     ):
         self.color = color
         self.evaluator = evaluator
@@ -140,6 +143,7 @@ class CatanMCTS:
         self.dirichlet_alpha = dirichlet_alpha
         self.dirichlet_weight = dirichlet_weight
 
+        self._heuristic = ActionHeuristic(hand_tracker=hand_tracker)
         self.root = MCTSNode(state=state, action=None, parent=None, prior=1.0)
 
     # ─── Public API ──────────────────────────────────────────────────────────
@@ -230,9 +234,15 @@ class CatanMCTS:
                 best_score = baseline
                 best_action: Action = PassTurn()
 
-                # Evaluate non-pass candidates (capped for speed)
+                # Evaluate non-pass candidates (capped for speed).
+                # Sort by heuristic score so we consider the most plausible
+                # actions first rather than a random subset.
                 candidates = [a for a in opp_actions if not isinstance(a, PassTurn)]
-                random.shuffle(candidates)  # avoid systematic bias from ordering
+                if len(candidates) > _MAX_OPP_CANDIDATES:
+                    scores = self._heuristic.score_actions(state, candidates, opp_color)
+                    candidates = [a for a, _ in sorted(
+                        zip(candidates, scores), key=lambda x: x[1], reverse=True
+                    )]
                 for action in candidates[:_MAX_OPP_CANDIDATES]:
                     try:
                         next_state = apply_action(state, action, opp_color)
@@ -258,8 +268,13 @@ class CatanMCTS:
         )
         if not actions:
             return
-        prior = 1.0 / len(actions)
-        for action in actions:
+
+        # Use heuristic-based priors instead of uniform weights.
+        # MCTS can still override these given enough iterations, but early
+        # exploration is steered toward intrinsically-valuable moves.
+        priors = self._heuristic.get_priors(self.root.state, actions, self.color)
+
+        for action, prior in zip(actions, priors):
             child_state = apply_action(self.root.state, action, self.color)
             self.root.children.append(MCTSNode(
                 state=child_state,
@@ -334,6 +349,7 @@ def find_best_action(
     opponent_rounds: int = 1,
     exploration_constant: float = 1.4,
     dev_card_played_this_turn: bool = False,
+    hand_tracker: Optional[HandTracker] = None,
     verbose: bool = False,
 ) -> Action:
     """
@@ -351,6 +367,9 @@ def find_best_action(
         Rounds of greedy opponent simulation in each leaf evaluation.
         1 is the recommended default (full 2-ply equivalent without tree bloat).
         Set to 0 to revert to fast one-ply if latency is critical.
+    hand_tracker : HandTracker, optional
+        When provided, Monopoly prior scoring uses observed hand distributions
+        instead of the structural fallback.
     time_limit : float | None
         Hard wall-clock cap in seconds (overrides iterations if hit first).
     """
@@ -361,6 +380,7 @@ def find_best_action(
         exploration_constant=exploration_constant,
         opponent_rounds=opponent_rounds,
         dev_card_played_this_turn=dev_card_played_this_turn,
+        hand_tracker=hand_tracker,
     )
     best = mcts.search(iterations=iterations, time_limit=time_limit)
     if verbose:

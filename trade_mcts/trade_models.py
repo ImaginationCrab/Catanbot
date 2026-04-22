@@ -28,7 +28,7 @@ from data.encoder import StateEncoder
 from data.replay import GameReplay
 from data.enums import Resource, LogType
 
-from trade_mcts.trade_encoder import Trade, TradeEncoder
+from trade_mcts.trade_encoder import Trade, TradeEncoder, generate_candidate_trades
 
 
 # ═══════════════════════════════════════════════
@@ -39,61 +39,112 @@ def extract_trade_events(game_data: dict) -> list[dict]:
     """
     Walk the event log and extract trade-related events.
 
-    The Colonist event format has:
-      - TRADE_OFFER (118): a player proposes a trade
-      - TRADE_COMPLETED (117): the trade is finalized between specific players
-      - Direct trade (115): immediate trade between two players
+    Returns two kinds of records:
+      - completed=True:  trade was accepted by responder_color
+      - completed=False: trade was proposed (TRADE_OFFER 118) but never
+        completed — every opponent rejected it.  All non-proposer players
+        get label=0 in the acceptance model.
 
-    We track which players accepted by looking at who the trade completed with.
+    Colonist log types used:
+      118 (TRADE_OFFER):    playerColor, offeredCardEnums, wantedCardEnums
+      117 (TRADE_COMPLETED): playerColorCreator, playerColorOffered,
+                             offeredCardEnums, wantedCardEnums
+      115 (LONGEST_ROAD alias, direct acceptance): playerColor,
+                             acceptingPlayerColor, givenCardEnums,
+                             receivedCardEnums
     """
     events = game_data['data']['eventHistory']['events']
-    trade_events = []
+
+    # First pass: collect all proposals and completions separately
+    proposals = []   # (event_idx, proposer, offering, requesting)
+    completions = []  # (event_idx, proposer, responder, offering, requesting)
 
     for i, event in enumerate(events):
         sc = event.get('stateChange', {})
         game_log = sc.get('gameLogState', {})
-        
-        # game_log is a dict of log entries, each with a 'text' field
+
         for log_entry in game_log.values():
             text = log_entry.get('text', {})
             log_type = text.get('type')
 
-            if log_type == LogType.TRADE_COMPLETED:
-                # Trade completed between specific players
+            if log_type == LogType.TRADE_OFFER:
+                proposer_color = text.get('playerColor')
+                offered = text.get('offeredCardEnums', [])
+                wanted = text.get('wantedCardEnums', [])
+                if proposer_color is not None and offered and wanted:
+                    proposals.append({
+                        'event_idx': i,
+                        'proposer_color': proposer_color,
+                        'offering': {r: offered.count(r) for r in set(offered)},
+                        'requesting': {r: wanted.count(r) for r in set(wanted)},
+                    })
+
+            elif log_type == LogType.TRADE_COMPLETED:
                 proposer_color = text.get('playerColorCreator')
                 responder_color = text.get('playerColorOffered')
                 offered = text.get('offeredCardEnums', [])
                 wanted = text.get('wantedCardEnums', [])
-                
                 if proposer_color is not None and responder_color is not None and offered and wanted:
-                    trade_events.append({
+                    completions.append({
                         'event_idx': i,
                         'proposer_color': proposer_color,
                         'responder_color': responder_color,
                         'offering': {r: offered.count(r) for r in set(offered)},
                         'requesting': {r: wanted.count(r) for r in set(wanted)},
-                        'responses': {responder_color: True},  # This responder accepted
-                        'completed': True,
-                        'completion_event_idx': i,
                     })
 
-            elif log_type == 115:  # Direct trade acceptance (type 115)
+            elif log_type == 115:  # direct acceptance
                 proposer_color = text.get('playerColor')
                 responder_color = text.get('acceptingPlayerColor')
                 offered = text.get('givenCardEnums', [])
                 wanted = text.get('receivedCardEnums', [])
-                
                 if proposer_color is not None and responder_color is not None and offered and wanted:
-                    trade_events.append({
+                    completions.append({
                         'event_idx': i,
                         'proposer_color': proposer_color,
                         'responder_color': responder_color,
                         'offering': {r: offered.count(r) for r in set(offered)},
                         'requesting': {r: wanted.count(r) for r in set(wanted)},
-                        'responses': {responder_color: True},  # This responder accepted
-                        'completed': True,
-                        'completion_event_idx': i,
                     })
+
+    # Second pass: match proposals to completions.
+    # A proposal is "rejected by all" if no completion references the same
+    # proposer + resource pair within the same turn window (~50 events).
+    def _resources_match(a: dict, b: dict) -> bool:
+        return a == b
+
+    trade_events = []
+
+    for prop in proposals:
+        matched_completion = None
+        for comp in completions:
+            if (comp['proposer_color'] == prop['proposer_color']
+                    and _resources_match(comp['offering'], prop['offering'])
+                    and _resources_match(comp['requesting'], prop['requesting'])
+                    and 0 <= comp['event_idx'] - prop['event_idx'] <= 60):
+                matched_completion = comp
+                break
+
+        if matched_completion is not None:
+            # Completed trade — accepted by one specific responder
+            trade_events.append({
+                'event_idx': prop['event_idx'],
+                'proposer_color': prop['proposer_color'],
+                'responder_color': matched_completion['responder_color'],
+                'offering': prop['offering'],
+                'requesting': prop['requesting'],
+                'completed': True,
+            })
+        else:
+            # Proposal that nobody accepted
+            trade_events.append({
+                'event_idx': prop['event_idx'],
+                'proposer_color': prop['proposer_color'],
+                'responder_color': None,  # no one accepted
+                'offering': prop['offering'],
+                'requesting': prop['requesting'],
+                'completed': False,
+            })
 
     return trade_events
 
@@ -148,9 +199,11 @@ def generate_acceptance_samples(
             continue
 
         proposer_color = te['proposer_color']
-        responder_color = te.get('responder_color')
+        responder_color = te.get('responder_color')  # None when all rejected
 
-        # For each non-proposer player, generate an acceptance sample
+        # For each non-proposer player, generate an acceptance sample.
+        # completed=True  → the one who accepted gets label=1, others get 0
+        # completed=False → everyone gets label=0 (universal rejection)
         for color in state.player_colors:
             if color == proposer_color:
                 continue
@@ -167,8 +220,7 @@ def generate_acceptance_samples(
             except Exception:
                 continue
 
-            # Label: 1 if this player accepted, 0 otherwise
-            accepted = 1.0 if color == responder_color else 0.0
+            accepted = 1.0 if (te['completed'] and color == responder_color) else 0.0
 
             yield {
                 'features': features,
@@ -183,16 +235,19 @@ def generate_acceptance_samples(
 def generate_proposal_samples(
     game_path: str | Path,
     encoder: Optional[TradeEncoder] = None,
+    negatives_per_positive: int = 4,
 ) -> Iterator[dict]:
     """
     Generate samples for the proposal policy.
 
-    For each turn in the game:
-    - If a trade was proposed: positive sample for that trade
-    - Generate negative samples from the candidate set that weren't proposed
+    For each trade event:
+    - Positive: the trade that was actually proposed (label=1)
+    - Negatives: other candidate trades the proposer could have made instead (label=0)
 
-    This trains the policy to predict which trades humans actually propose.
+    Iterates directly over trade events (not turn boundaries) so the proposer
+    color always matches the trade event regardless of turn-boundary alignment.
     """
+    import random as _random
     encoder = encoder or TradeEncoder()
 
     with open(game_path, 'r') as f:
@@ -201,60 +256,70 @@ def generate_proposal_samples(
     replay = GameReplay(game_data)
     trade_events = extract_trade_events(game_data)
 
-    # Index trades by their event_idx for quick lookup
-    trade_by_event = {te['event_idx']: te for te in trade_events}
+    for te in trade_events:
+        proposer_color = te['proposer_color']
+        if proposer_color is None:
+            continue
+        if not te['offering'] or not te['requesting']:
+            continue
 
-    # Walk through the game turn by turn
-    for turn_idx in range(1, len(replay._turn_boundaries)):
-        state = replay.replay_to_turn(turn_idx)
+        # Replay to state just before the trade offer
+        try:
+            state = replay.replay_to_event(te['event_idx'])
+        except Exception:
+            continue
+
         if state.is_setup_phase():
             continue
 
-        current_player = state.current_player_color
+        # Build positive Trade object
+        pos_responder = next(
+            (c for c in state.player_colors if c != proposer_color), None
+        )
+        if pos_responder is None:
+            continue
 
-        # Check if a trade was proposed during this turn
-        turn_start = replay._turn_boundaries[turn_idx]
-        turn_end = (
-            replay._turn_boundaries[turn_idx + 1]
-            if turn_idx + 1 < len(replay._turn_boundaries)
-            else len(replay.events)
+        positive_trade = Trade(
+            proposer_color=proposer_color,
+            responder_color=te.get('responder_color') or pos_responder,
+            offering=te['offering'],
+            requesting=te['requesting'],
         )
 
-        proposed_trade = None
-        for ei in range(turn_start, turn_end):
-            if ei in trade_by_event:
-                te = trade_by_event[ei]
-                if te['proposer_color'] == current_player:
-                    proposed_trade = te
-                    break
+        try:
+            pos_features = encoder.encode_for_proposal(state, positive_trade, proposer_color)
+        except Exception:
+            continue
 
-        if proposed_trade is not None:
-            # Positive sample: the trade that was actually proposed
-            for color in state.player_colors:
-                if color == current_player:
-                    continue
-                trade = Trade(
-                    proposer_color=current_player,
-                    responder_color=color,
-                    offering=proposed_trade['offering'],
-                    requesting=proposed_trade['requesting'],
-                )
-                features = encoder.encode_for_proposal(state, trade, current_player)
-                yield {
-                    'features': features,
-                    'label': 1.0,
-                    'proposer_color': current_player,
-                    'turn': state.current_turn,
-                }
-                break  # One positive per turn
+        yield {
+            'features': pos_features,
+            'label': 1.0,
+            'proposer_color': proposer_color,
+            'turn': state.current_turn,
+        }
 
-        # Negative sample: "no trade" for turns without trades
-        if proposed_trade is None:
-            features = encoder.encode_for_proposal(state, None, current_player)
+        # Negative samples: other candidate trades not proposed this turn.
+        # These share the same game state, so the model must learn to distinguish
+        # trade quality rather than "trade vs. no-trade".
+        candidates = generate_candidate_trades(
+            state, proposer_color, max_candidates=30, include_no_trade=False
+        )
+        negatives = [
+            t for t in candidates
+            if t is not None
+            and not (t.offering == te['offering']
+                     and t.requesting == te['requesting'])
+        ]
+        _random.shuffle(negatives)
+        for trade in negatives[:negatives_per_positive]:
+            try:
+                neg_features = encoder.encode_for_proposal(state, trade, proposer_color)
+            except Exception:
+                continue
             yield {
-                'features': features,
+                'features': neg_features,
                 'label': 0.0,
-                'proposer_color': current_player,
+                'proposer_color': proposer_color,
                 'turn': state.current_turn,
             }
 
@@ -367,15 +432,15 @@ class TradeDataset(Dataset):
         return self.features[idx], self.labels[idx]
 
 
-class NpzStreamDataset(Dataset):
+class NpyMmapDataset(Dataset):
     """
-    Memory-efficient dataset that reads from a .npz file using mmap.
-    Never loads the full array into RAM — safe for 5M+ samples.
+    Memory-efficient dataset backed by separate .npy files.
+    Features are memory-mapped (never loaded into RAM); labels are small.
     """
-    def __init__(self, npz_path: str):
-        data = np.load(npz_path, mmap_mode='r')
-        self.features = data['features']  # memory-mapped, not loaded
-        self.labels = data['labels']
+    def __init__(self, feat_path: str, lbl_path: str):
+        # mmap_mode='r' on a .npy file is a true OS memory map — no RAM cost
+        self.features = np.load(feat_path, mmap_mode='r')
+        self.labels = np.load(lbl_path)
 
     def __len__(self):
         return len(self.labels)
@@ -394,16 +459,17 @@ def train_acceptance_model(
     lr: float = 1e-3,
     val_split: float = 0.15,
     device: str = 'cpu',
-    npz_path: str = None,
+    feat_path: str = None,
+    lbl_path: str = None,
+    npz_path: str = None,  # legacy, ignored
 ) -> tuple['TradeAcceptanceModel', dict]:
     """
     Train the acceptance model.
-    Pass npz_path to stream from disk (memory-efficient for large datasets).
+    Pass feat_path + lbl_path to stream from disk (memory-efficient for large datasets).
     Returns (model, training_history).
     """
-    if npz_path is not None:
-        # Stream from disk — safe for 5M+ samples
-        full_ds = NpzStreamDataset(npz_path)
+    if feat_path is not None and lbl_path is not None:
+        full_ds = NpyMmapDataset(feat_path, lbl_path)
         n = len(full_ds)
         val_n = int(n * val_split)
         train_n = n - val_n
@@ -422,7 +488,6 @@ def train_acceptance_model(
     train_dl = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=0)
     val_dl = DataLoader(val_ds, batch_size=batch_size, num_workers=0)
 
-    input_dim = input_dim if npz_path is not None else features.shape[1]
     model = TradeAcceptanceModel(input_dim).to(device)
 
     criterion = nn.BCELoss()
@@ -492,14 +557,16 @@ def train_proposal_policy(
     lr: float = 1e-3,
     val_split: float = 0.15,
     device: str = 'cpu',
-    npz_path: str = None,
+    feat_path: str = None,
+    lbl_path: str = None,
+    npz_path: str = None,  # legacy, ignored
 ) -> tuple['TradeProposalPolicy', dict]:
     """
     Train the proposal policy as a binary classifier.
-    Pass npz_path to stream from disk (memory-efficient for large datasets).
+    Pass feat_path + lbl_path to stream from disk (memory-efficient for large datasets).
     """
-    if npz_path is not None:
-        full_ds = NpzStreamDataset(npz_path)
+    if feat_path is not None and lbl_path is not None:
+        full_ds = NpyMmapDataset(feat_path, lbl_path)
         n = len(full_ds)
         val_n = int(n * val_split)
         train_n = n - val_n
@@ -517,7 +584,6 @@ def train_proposal_policy(
     train_dl = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=0)
     val_dl = DataLoader(val_ds, batch_size=batch_size, num_workers=0)
 
-    input_dim = input_dim if npz_path is not None else features.shape[1]
     model = TradeProposalPolicy(input_dim).to(device)
     criterion = nn.BCEWithLogitsLoss()
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)

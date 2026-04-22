@@ -57,10 +57,13 @@ class GameReplay:
             cs = sc.get('currentState', {})
             new_turn = cs.get('completedTurns')
             if new_turn is not None and new_turn > current_turn:
-                # Fill in any skipped turns
-                while current_turn < new_turn:
+                # Cap jump size — malformed games with huge completedTurns values
+                # would otherwise create thousands of boundaries and cause O(n²) replay.
+                capped = min(new_turn, current_turn + 200)
+                while current_turn < capped:
                     self._turn_boundaries.append(i)
                     current_turn += 1
+                current_turn = new_turn  # keep counter in sync even if capped
 
     @property
     def base_state(self) -> CatanState:

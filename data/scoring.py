@@ -89,11 +89,13 @@ def relative_position_score(
     is_leader = my_vp > max_opp_vp
     pack_lead = (my_vp - avg_opp_vp) / max(vp_to_win, 1)
 
-    # Only penalize significant leads (2+ VP above average)
+    # Tall-poppy penalty: others target the VP leader.
+    # Only meaningful late game — early on being ahead is just good.
+    # Ramps linearly from 0 at turn 0 to full weight at turn 40+.
+    game_progress = min(state.current_turn / 40.0, 1.0)
     tall_poppy_penalty = 0.0
     if is_leader and pack_lead > 0.2:
-        # Penalty scales with how much we stick out
-        tall_poppy_penalty = min(pack_lead * 0.3, 0.15)
+        tall_poppy_penalty = min(pack_lead * 0.3, 0.15) * game_progress
 
     win_proximity = my_vp / vp_to_win
 
@@ -182,11 +184,14 @@ def economic_quality_score(
     grn = rcounts.get(Resource.GRAIN, 0)
     ore = rcounts.get(Resource.ORE, 0)
 
-    if lum >= 1 and brk >= 1:
+    has_settlement_pieces = player.settlements_remaining > 0
+    has_city_pieces = player.cities_remaining > 0
+
+    if lum >= 1 and brk >= 1 and has_settlement_pieces:
         hand_score += 0.1
-    if lum >= 1 and brk >= 1 and wol >= 1 and grn >= 1:
+    if lum >= 1 and brk >= 1 and wol >= 1 and grn >= 1 and has_settlement_pieces:
         hand_score += 0.3
-    if ore >= 3 and grn >= 2:
+    if ore >= 3 and grn >= 2 and has_city_pieces:
         hand_score += 0.3
     if wol >= 1 and grn >= 1 and ore >= 1:
         hand_score += 0.15
