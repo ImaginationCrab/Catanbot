@@ -113,54 +113,140 @@ class MCTSAgent(BaseAgent):
 
     # ── Setup heuristics ──────────────────────────────────────────────────────
 
-    def _corner_production_score(self, state: CatanState, cidx: int) -> float:
-        """
-        Score a corner by expected resource production + diversity + port bonus.
-        Used for initial settlement placement.
-        """
-        topo = state.topology
-        score = 0.0
-        resource_types: set = set()
-
+    def _corner_production(self, topo, cidx: int) -> tuple[float, dict]:
+        """Return (total_pip_score, {resource: pip_score}) for a corner."""
+        prod = 0.0
+        by_resource: dict[int, float] = {}
         for hex_idx in topo.corner_to_hexes.get(cidx, []):
             dice_num = topo.hex_dice_numbers.get(hex_idx, 0)
             resource = topo.hex_resources.get(hex_idx)
             if resource is not None and dice_num in _DICE_PROB:
-                score += _DICE_PROB[dice_num]
-                resource_types.add(int(resource))
+                r = int(resource)
+                pip = _DICE_PROB[dice_num]
+                prod += pip
+                by_resource[r] = by_resource.get(r, 0.0) + pip
+        return prod, by_resource
 
-        # Bonus for resource diversity (up to 3 hex types per corner)
-        score += len(resource_types) * 0.03
-
-        # Bonus for port access
-        if cidx in topo.corner_ports:
-            score += 0.04
-
-        return score
-
-    def choose_setup_settlement(self, state, color, valid_corners):
-        """Pick the corner with the highest production score."""
-        return max(valid_corners, key=lambda c: self._corner_production_score(state, c))
-
-    def choose_setup_road(self, state, color, settlement_corner, valid_edges):
+    def _expansion_value(self, state: CatanState, cidx: int) -> float:
         """
-        Pick the road edge that opens up the most valid new settlement spots.
-        Falls back to a random choice if all edges score equally.
+        Score how good the neighbours reachable from this corner are.
+        Looks two road-hops away (the realistic range for a second settlement
+        built off this road) and returns the average production score of
+        still-valid corners in that neighbourhood.
         """
         topo = state.topology
         occupied = set(state.corner_buildings.keys())
 
-        def expansion_score(eidx: int) -> int:
-            count = 0
+        # Collect corners one road-hop away that are still valid settle spots
+        reachable: set[int] = set()
+        for eidx in topo.corner_to_edges.get(cidx, []):
+            for nbr in topo.edge_to_corners.get(eidx, []):
+                if nbr == cidx or nbr in occupied:
+                    continue
+                if any(adj in occupied for adj in topo.get_adjacent_corners(nbr)):
+                    continue
+                reachable.add(nbr)
+
+        if not reachable:
+            return 0.0
+
+        scores = [self._corner_production(topo, c)[0] for c in reachable]
+        return sum(scores) / len(scores)
+
+    def _port_bonus(self, topo, cidx: int, resource_prod: dict[int, float]) -> float:
+        """
+        Value a port corner based on what it actually produces.
+        A 2:1 port is only great if you produce that resource well;
+        a 3:1 port is a modest universal bonus.
+        """
+        port = topo.corner_ports.get(cidx)
+        if port is None:
+            return 0.0
+        _port_type, ratio, resource = port
+        if resource is None:
+            # 3:1 generic port — modest bonus
+            return 0.05
+        # 2:1 specific port — scales with production of that resource
+        r = int(resource)
+        prod = resource_prod.get(r, 0.0)
+        # max pip score for any single resource is ~0.278 (6 or 8)
+        return min(prod / 0.278, 1.0) * 0.18
+
+    def _score_first_settlement(self, state: CatanState, cidx: int) -> float:
+        topo = state.topology
+        prod, by_res = self._corner_production(topo, cidx)
+        diversity = len(by_res) * 0.04
+        port = self._port_bonus(topo, cidx, by_res)
+        expansion = self._expansion_value(state, cidx) * 0.25
+        return prod + diversity + port + expansion
+
+    def _score_second_settlement(
+        self, state: CatanState, cidx: int, first_by_res: dict[int, float]
+    ) -> float:
+        """
+        Score the second settlement.  Rewards complementary resources relative
+        to the first settlement, strong port synergy, and expansion potential.
+        """
+        topo = state.topology
+        prod, by_res = self._corner_production(topo, cidx)
+        diversity = len(by_res) * 0.04
+
+        # Prefer resources not already well-covered by first settlement
+        complement = 0.0
+        for r, pip in by_res.items():
+            existing = first_by_res.get(r, 0.0)
+            # New resource type → full credit; overlapping → diminishing return
+            complement += pip * (1.0 - min(existing / 0.20, 1.0))
+        complement = min(complement / 0.5, 1.0) * 0.12
+
+        # Port synergy: value a 2:1 port highly if EITHER settlement produces it
+        combined_res = dict(first_by_res)
+        for r, pip in by_res.items():
+            combined_res[r] = combined_res.get(r, 0.0) + pip
+        port = self._port_bonus(topo, cidx, combined_res)
+
+        expansion = self._expansion_value(state, cidx) * 0.25
+        return prod + diversity + complement + port + expansion
+
+    def choose_setup_settlement(self, state, color, valid_corners):
+        topo = state.topology
+        # Check if this player already placed a first settlement
+        my_corners = [
+            cidx for cidx, (owner, _) in state.corner_buildings.items()
+            if owner == color
+        ]
+        if not my_corners:
+            # First settlement: standalone score
+            return max(valid_corners, key=lambda c: self._score_first_settlement(state, c))
+        else:
+            # Second settlement: complement the first
+            first_cidx = my_corners[0]
+            _, first_by_res = self._corner_production(topo, first_cidx)
+            return max(
+                valid_corners,
+                key=lambda c: self._score_second_settlement(state, c, first_by_res),
+            )
+
+    def choose_setup_road(self, state, color, settlement_corner, valid_edges):
+        """
+        Pick the road that opens up the most high-value reachable corners.
+        Weights each reachable corner by its first-settlement score rather than
+        just counting them, so roads point toward better expansion spots.
+        """
+        topo = state.topology
+        occupied = set(state.corner_buildings.keys())
+
+        def road_score(eidx: int) -> float:
+            score = 0.0
             for cidx in topo.edge_to_corners.get(eidx, []):
                 if cidx == settlement_corner or cidx in occupied:
                     continue
                 if any(adj in occupied for adj in topo.get_adjacent_corners(cidx)):
                     continue
-                count += 1
-            return count
+                score += self._score_first_settlement(state, cidx)
+            return score
 
-        return max(valid_edges, key=expansion_score)
+        return max(valid_edges, key=road_score)
 
     # ── Main-phase decision ────────────────────────────────────────────────────
 

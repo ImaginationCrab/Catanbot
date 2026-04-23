@@ -152,8 +152,9 @@ class CatanGameEngine:
 
     def run_setup_phase(self) -> None:
         """Snake-draft setup: each player places 2 settlements + 2 roads."""
-        colors = self.state.player_colors
-        # Snake order: 1,2,3,4,4,3,2,1
+        colors = list(self.state.player_colors)
+        random.shuffle(colors)
+        # Snake order: e.g. [3,1,4,2, 2,4,1,3]
         order = colors + list(reversed(colors))
 
         for i, color in enumerate(order):
