@@ -26,6 +26,8 @@ from mcts.actions import (
 )
 from mcts.state_transition import apply_action, _update_port_access, _update_longest_road
 
+_RESOURCE_VALUES = list(range(1, 6))  # int values of all 5 resources
+
 
 # Standard Catan dev card deck: 14 knights, 5 VP, 2 road building, 2 YoP, 2 monopoly
 _DEV_CARD_DECK: list[int] = (
@@ -185,9 +187,16 @@ class CatanGameEngine:
     # ── Main phase helpers ─────────────────────────────────────────────────────
 
     def _distribute_resources(self, dice_total: int) -> dict[int, int]:
-        """Give resources from the dice roll. Returns {color: cards_received}."""
+        """
+        Give resources from the dice roll. Returns {color: cards_received}.
+
+        Official rule: if the bank cannot cover the total owed for a resource
+        type, no player receives any of that resource this roll.
+        """
         state = self.state
-        received: dict[int, int] = {}
+
+        # First pass: tally what each player is owed per resource type
+        pending: dict[int, dict[int, int]] = {}   # color → {res_val: amount}
         for corner_idx, hex_idx, resource in state.topology.get_corners_for_dice(dice_total):
             if hex_idx == state.robber_hex:
                 continue
@@ -196,34 +205,64 @@ class CatanGameEngine:
             owner, btype = state.corner_buildings[corner_idx]
             amount = 1 if btype == BuildingType.SETTLEMENT else 2
             res_val = int(resource)
-            available = state.bank_resources.get(res_val, 0)
-            given = min(available, amount)
-            state.bank_resources[res_val] -= given
-            state.players[owner].resource_cards.extend([res_val] * given)
-            received[owner] = received.get(owner, 0) + given
+            pending.setdefault(owner, {})
+            pending[owner][res_val] = pending[owner].get(res_val, 0) + amount
+
+        # Compute total needed per resource type
+        total_needed: dict[int, int] = {}
+        for res_dict in pending.values():
+            for res_val, amount in res_dict.items():
+                total_needed[res_val] = total_needed.get(res_val, 0) + amount
+
+        # Resource types where the bank cannot cover the full demand are blocked
+        blocked: set[int] = {
+            res_val for res_val, needed in total_needed.items()
+            if state.bank_resources.get(res_val, 0) < needed
+        }
+
+        # Second pass: distribute only unblocked resources
+        received: dict[int, int] = {}
+        for owner, res_dict in pending.items():
+            for res_val, amount in res_dict.items():
+                if res_val in blocked:
+                    continue
+                state.bank_resources[res_val] -= amount
+                state.players[owner].resource_cards.extend([res_val] * amount)
+                received[owner] = received.get(owner, 0) + amount
         return received
 
     def _handle_seven(self, current_color: int, agent) -> None:
         """Discard half from players with >7 cards, move robber, optionally steal."""
         state = self.state
 
-        # Discard: all players with >7 cards lose half (rounded down)
+        # Discard: each player with >7 cards chooses what to discard via their agent
         for color, player in state.players.items():
             if player.total_resources > 7:
                 discard_n = player.total_resources // 2
-                for _ in range(discard_n):
-                    if player.resource_cards:
-                        card = random.choice(player.resource_cards)
-                        player.resource_cards.remove(card)
-                        state.bank_resources[card] = state.bank_resources.get(card, 0) + 1
+                discard_agent = self.agents.get(color, agent)
+                discards = discard_agent.choose_discard(state, color, discard_n)
+                # Validate and apply; fall back to random for any invalid entries
+                temp = list(player.resource_cards)
+                validated: list[int] = []
+                for res_val in discards:
+                    if res_val in temp:
+                        validated.append(res_val)
+                        temp.remove(res_val)
+                while len(validated) < discard_n and temp:
+                    card = random.choice(temp)
+                    validated.append(card)
+                    temp.remove(card)
+                for res_val in validated:
+                    player.resource_cards.remove(res_val)
+                    state.bank_resources[res_val] = state.bank_resources.get(res_val, 0) + 1
 
-        # Move robber
+        # Move robber (active player chooses)
         valid_hexes = [h for h in state.topology.hex_positions if h != state.robber_hex]
         if valid_hexes:
             new_hex = agent.choose_robber_hex(state, current_color, valid_hexes)
             state.robber_hex = new_hex
 
-            # Steal one card from a random opponent on that hex
+            # Active player chooses who to steal from
             victims: list[int] = []
             for cidx in state.topology.hex_to_corners.get(new_hex, []):
                 if cidx in state.corner_buildings:
@@ -236,7 +275,7 @@ class CatanGameEngine:
                         victims.append(owner)
 
             if victims:
-                victim = random.choice(victims)
+                victim = agent.choose_steal_target(state, current_color, victims)
                 stolen = random.choice(state.players[victim].resource_cards)
                 state.players[victim].resource_cards.remove(stolen)
                 state.players[current_color].resource_cards.append(stolen)
@@ -258,6 +297,47 @@ class CatanGameEngine:
                 return color
         return None
 
+    def _apply_trade(self, trade, proposer: int, acceptor: int) -> None:
+        """Apply an accepted player-to-player trade to the game state."""
+        proposer_p = self.state.players[proposer]
+        acceptor_p = self.state.players[acceptor]
+        for res, cnt in trade.offering.items():
+            for _ in range(cnt):
+                if res in proposer_p.resource_cards:
+                    proposer_p.resource_cards.remove(res)
+                acceptor_p.resource_cards.append(res)
+        for res, cnt in trade.requesting.items():
+            for _ in range(cnt):
+                if res in acceptor_p.resource_cards:
+                    acceptor_p.resource_cards.remove(res)
+                proposer_p.resource_cards.append(res)
+
+    def _handle_trade_phase(self, color: int, agent) -> None:
+        """Let the active player propose one trade; ask each opponent to accept."""
+        try:
+            trade = agent.choose_trade(self.state, color)
+        except Exception:
+            return
+        if trade is None:
+            return
+
+        targets = (
+            [trade.responder_color]
+            if trade.responder_color is not None
+            else [c for c in self.state.player_colors if c != color]
+        )
+        for target in targets:
+            target_agent = self.agents.get(target)
+            if target_agent is None:
+                continue
+            try:
+                accepts = target_agent.respond_to_trade(self.state, target, trade, color)
+            except Exception:
+                accepts = False
+            if accepts:
+                self._apply_trade(trade, color, target)
+                break
+
     # ── Main loop ─────────────────────────────────────────────────────────────
 
     def run_main_phase(self) -> tuple[int, GameStats]:
@@ -276,12 +356,23 @@ class CatanGameEngine:
             color = colors[color_idx % len(colors)]
             self.state.current_player_color = color
             agent = self.agents[color]
+            dev_played = False
 
             # Record VP milestones
             if global_turn in milestone_turns:
                 stats.vp_at_turns[global_turn] = {
                     c: self.state.players[c].total_vp for c in colors
                 }
+
+            # Pre-roll phase: player may play exactly one Knight before rolling
+            try:
+                pre_roll = agent.choose_pre_roll_action(self.state, color)
+                if isinstance(pre_roll, PlayKnight):
+                    self.state = apply_action(self.state, pre_roll, color)
+                    dev_played = True
+                    stats.action_counts[color] = stats.action_counts.get(color, 0) + 1
+            except Exception:
+                pass
 
             # Roll dice
             d1, d2 = random.randint(1, 6), random.randint(1, 6)
@@ -296,13 +387,16 @@ class CatanGameEngine:
                 for c, n in received.items():
                     stats.resources_collected[c] = stats.resources_collected.get(c, 0) + n
 
-            # Player's main-phase actions
-            dev_played = False
+            # Trade phase — active player may propose one player-to-player trade
+            self._handle_trade_phase(color, agent)
+
+            # Snapshot dev cards now — cards bought this turn cannot be played this turn
+            dev_cards_at_turn_start = list(self.state.players[color].dev_cards)
             actions_this_turn = 0
 
             while actions_this_turn < _MAX_ACTIONS_PER_TURN:
                 try:
-                    action = agent.choose_action(self.state, color, dev_played)
+                    action = agent.choose_action(self.state, color, dev_played, dev_cards_at_turn_start)
                 except Exception:
                     break
 

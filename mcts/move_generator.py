@@ -192,6 +192,8 @@ def get_legal_dev_card_plays(
     state: CatanState,
     color: int,
     dev_card_played_this_turn: bool = False,
+    dev_cards_at_turn_start: Optional[list] = None,
+    hand_tracker=None,
 ) -> list[Action]:
     """
     Enumerate all legal dev card play actions.
@@ -199,8 +201,10 @@ def get_legal_dev_card_plays(
     VP cards are not included: they are revealed automatically by Colonist
     and do not require a bot decision.
 
-    dev_card_played_this_turn: if True, only passive cards (none here) are
-    returned — you cannot play two dev cards in one turn.
+    dev_card_played_this_turn: if True, no dev cards can be played this turn.
+    dev_cards_at_turn_start: snapshot of the player's dev cards at the start
+        of this turn. Only cards in this list may be played — cards purchased
+        this turn are excluded (official rule: cannot play a card bought this turn).
     """
     player = state.players.get(color)
     if player is None or dev_card_played_this_turn:
@@ -208,7 +212,8 @@ def get_legal_dev_card_plays(
 
     topo = state.topology
     actions: list[Action] = []
-    hand = player.dev_cards  # list of DevCard int values
+    # Cards eligible to play: only those held at turn start (not just purchased)
+    hand = dev_cards_at_turn_start if dev_cards_at_turn_start is not None else player.dev_cards
 
     # ── Knight ──────────────────────────────────────────────────────────────
     if DevCard.KNIGHT in hand:
@@ -236,6 +241,15 @@ def get_legal_dev_card_plays(
     # ── Monopoly ─────────────────────────────────────────────────────────────
     if DevCard.MONOPOLY in hand:
         for res in Resource:
+            if hand_tracker is not None:
+                # Filter targets by what opponents are believed to hold.
+                # Only generate this action when expected gain is non-trivial.
+                expected = sum(
+                    hand_tracker.get_hand_distribution(opp).get(int(res), (0.0, 0.0))[0]
+                    for opp in state.player_colors if opp != color
+                )
+                if expected < 0.5:
+                    continue
             actions.append(PlayMonopoly(int(res)))
 
     # ── Road Building ────────────────────────────────────────────────────────
@@ -284,6 +298,8 @@ def get_legal_actions(
     state: CatanState,
     color: int,
     dev_card_played_this_turn: bool = False,
+    dev_cards_at_turn_start: Optional[list] = None,
+    hand_tracker=None,
 ) -> list[Action]:
     """
     Return every legal action for `color` during the main phase (after dice roll).
@@ -293,6 +309,7 @@ def get_legal_actions(
 
     dev_card_played_this_turn: set True once a dev card has been played this
         turn so that a second play is not suggested.
+    hand_tracker: optional HandTracker for filtering monopoly candidates.
     """
     player = state.players.get(color)
     if player is None:
@@ -309,7 +326,10 @@ def get_legal_actions(
     ):
         actions.append(BuyDevCard())
 
-    actions.extend(get_legal_dev_card_plays(state, color, dev_card_played_this_turn))
+    actions.extend(get_legal_dev_card_plays(
+        state, color, dev_card_played_this_turn, dev_cards_at_turn_start,
+        hand_tracker=hand_tracker,
+    ))
     actions.extend(get_legal_bank_trades(state, color))
     actions.append(PassTurn())
 

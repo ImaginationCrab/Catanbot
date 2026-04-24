@@ -16,8 +16,8 @@ class TileType(IntEnum):
     GRAIN = 1
     ORE = 2
     LUMBER = 3
-    BRICK = 4
-    WOOL = 5
+    WOOL = 4
+    BRICK = 5
     GOLD = 6
     OCEAN = 7
     FOG = 8

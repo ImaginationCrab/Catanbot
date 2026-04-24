@@ -13,12 +13,12 @@ def hex_corners(hx: int, hy: int) -> list[tuple[int, int, int]]:
     z=0 and z=1 are the two corners 'owned' by this hex.
     """
     return [
-        (hx, hy, 0),           # this hex's z=0
-        (hx, hy, 1),           # this hex's z=1
-        (hx + 1, hy - 1, 1),   # neighbor's z=1 bottom-right
-        (hx + 1, hy, 1),       # neighbor's z=1 right
-        (hx, hy + 1, 0),       # neighbor's z=0 bottom-left
-        (hx - 1, hy + 1, 0),   # neighbor's z=0 left
+        (hx, hy, 0),           # upper-right (owned)
+        (hx, hy, 1),           # upper-left (owned)
+        (hx + 1, hy, 1),       # right
+        (hx, hy + 1, 0),       # lower-right
+        (hx, hy + 1, 1),       # lower-left
+        (hx - 1, hy + 1, 0),   # left
     ]
 
 
@@ -46,6 +46,9 @@ class BoardTopology:
     corner_coord_to_idx: dict[tuple[int, int, int], int] = field(default_factory=dict)
     edge_coord_to_idx: dict[tuple[int, int, int], int] = field(default_factory=dict)
     corner_ports: dict[int, tuple[int, int, Optional[int]]] = field(default_factory=dict)
+    edge_ports: dict[int, tuple[int, int, Optional[int]]] = field(default_factory=dict)
+    # (coord1, coord2, port_type, ratio, resource) for all 9 ports — used for rendering
+    port_edge_corners: list = field(default_factory=list)
 
     hex_to_corners: dict[int, list[int]] = field(default_factory=dict)
     hex_to_edges: dict[int, list[int]] = field(default_factory=dict)
@@ -149,8 +152,8 @@ class BoardTopology:
     def _parse_ports(self, map_state: dict):
         from data.enums import PortType, PORT_TRADE_RATIOS
 
-        for idx_str, port_data in map_state.get('portEdgeStates', {}).items():
-            port_coord = (port_data['x'], port_data['y'], port_data['z'])
+        for port_data in map_state.get('portEdgeStates', {}).values():
+            px, py, pz = port_data['x'], port_data['y'], port_data['z']
             port_type = port_data['type']
 
             if port_type not in [p.value for p in PortType]:
@@ -159,9 +162,20 @@ class BoardTopology:
             pt = PortType(port_type)
             resource, ratio = PORT_TRADE_RATIOS[pt]
 
-            eidx = self.edge_coord_to_idx.get(port_coord)
-            if eidx and eidx in self.edge_to_corners:
-                for cidx in self.edge_to_corners[eidx]:
+            # portEdgeStates: pz=0=top, pz=1=top-left, pz=2=bottom-left.
+            # Derive the two port corners directly from (px,py,pz) — they all
+            # belong to the land hex at (px,py) so they're in corner_coord_to_idx.
+            if pz == 0:
+                c1, c2 = (px, py, 0), (px, py, 1)
+            elif pz == 1:
+                c1, c2 = (px, py, 1), (px - 1, py + 1, 0)
+            else:  # pz == 2
+                c1, c2 = (px - 1, py + 1, 0), (px, py + 1, 1)
+
+            self.port_edge_corners.append((c1, c2, port_type, ratio, resource))
+            for coord in (c1, c2):
+                cidx = self.corner_coord_to_idx.get(coord)
+                if cidx is not None:
                     self.corner_ports[cidx] = (port_type, ratio, resource)
 
     def get_adjacent_corners(self, corner_idx: int) -> list[int]:

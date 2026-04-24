@@ -84,7 +84,6 @@ def _update_port_access(state: CatanState, color: int, corner_idx: int) -> None:
         if ratio < player.bank_trade_ratios.get(res_val, 4):
             player.bank_trade_ratios[res_val] = ratio
     else:
-        # 3:1 generic port — apply to all resources
         for r in Resource:
             if ratio < player.bank_trade_ratios.get(int(r), 4):
                 player.bank_trade_ratios[int(r)] = ratio

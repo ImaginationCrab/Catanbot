@@ -157,7 +157,7 @@ class StateEncoder:
 
             # Port
             if cidx in state.topology.corner_ports:
-                port_type, ratio, resource = state.topology.corner_ports[cidx]
+                _, ratio, _ = state.topology.corner_ports[cidx]
                 feat[cidx, 6] = 1.0
                 feat[cidx, 7] = 1.0 if ratio == 3 else 0.0
                 feat[cidx, 8] = 1.0 if ratio == 2 else 0.0

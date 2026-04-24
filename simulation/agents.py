@@ -17,9 +17,9 @@ from __future__ import annotations
 import random
 from typing import Optional
 
-from data.enums import BuildingType, Resource
+from data.enums import BuildingType, DevCard, Resource
 from data.state import CatanState
-from mcts.actions import PassTurn
+from mcts.actions import PassTurn, PlayKnight
 from mcts.move_generator import get_legal_actions
 
 
@@ -47,13 +47,46 @@ class BaseAgent:
     ) -> int:
         raise NotImplementedError
 
-    def choose_action(self, state: CatanState, color: int, dev_played: bool):
+    def choose_action(
+        self,
+        state: CatanState,
+        color: int,
+        dev_played: bool,
+        dev_cards_at_turn_start: Optional[list] = None,
+    ):
         raise NotImplementedError
 
     def choose_robber_hex(
         self, state: CatanState, color: int, valid_hexes: list[int]
     ) -> int:
         raise NotImplementedError
+
+    def choose_discard(
+        self, state: CatanState, color: int, discard_count: int
+    ) -> list[int]:
+        """Return a list of `discard_count` resource int values to discard."""
+        raise NotImplementedError
+
+    def choose_steal_target(
+        self, state: CatanState, color: int, valid_victims: list[int]
+    ) -> int:
+        """Return the color of the player to steal from."""
+        raise NotImplementedError
+
+    def choose_pre_roll_action(self, state: CatanState, color: int):
+        """
+        Called before the dice roll. May return PlayKnight or PassTurn.
+        Knights are the only card playable before rolling.
+        """
+        raise NotImplementedError
+
+    def choose_trade(self, state: CatanState, color: int):
+        """Return a Trade to propose this turn, or None to skip trading."""
+        return None
+
+    def respond_to_trade(self, state: CatanState, color: int, trade, proposer_color: int) -> bool:
+        """Return True to accept the proposed trade."""
+        return False
 
 
 class RandomAgent(BaseAgent):
@@ -70,12 +103,35 @@ class RandomAgent(BaseAgent):
     def choose_setup_road(self, state, color, settlement_corner, valid_edges):
         return random.choice(valid_edges)
 
-    def choose_action(self, state, color, dev_played):
-        actions = get_legal_actions(state, color, dev_played)
+    def choose_action(self, state, color, dev_played, dev_cards_at_turn_start=None):
+        actions = get_legal_actions(state, color, dev_played, dev_cards_at_turn_start)
         return random.choice(actions)
 
     def choose_robber_hex(self, state, color, valid_hexes):
         return random.choice(valid_hexes)
+
+    def choose_discard(self, state, color, discard_count):
+        cards = list(state.players[color].resource_cards)
+        discards = []
+        for _ in range(discard_count):
+            card = random.choice(cards)
+            cards.remove(card)
+            discards.append(card)
+        return discards
+
+    def choose_steal_target(self, state, color, valid_victims):
+        return random.choice(valid_victims)
+
+    def choose_pre_roll_action(self, state, color):
+        return PassTurn()
+
+    def respond_to_trade(self, state, color, trade, proposer_color):
+        player = state.players[color]
+        counts = player.resource_counts
+        for res, cnt in trade.requesting.items():
+            if counts.get(res, 0) < cnt:
+                return False
+        return sum(trade.offering.values()) >= sum(trade.requesting.values())
 
 
 class MCTSAgent(BaseAgent):
@@ -250,8 +306,13 @@ class MCTSAgent(BaseAgent):
 
     # ── Main-phase decision ────────────────────────────────────────────────────
 
-    def choose_action(self, state, color, dev_played):
+    def choose_action(self, state, color, dev_played, dev_cards_at_turn_start=None):
         from mcts.search import find_best_action
+        from trade_mcts.hand_tracker import HandTracker
+
+        tracker = HandTracker(observer_color=color, player_colors=state.player_colors)
+        for c, p in state.players.items():
+            tracker.observe_set_hand(c, p.resource_cards)
 
         return find_best_action(
             state,
@@ -260,6 +321,8 @@ class MCTSAgent(BaseAgent):
             iterations=self.iterations,
             opponent_rounds=self.opponent_rounds,
             dev_card_played_this_turn=dev_played,
+            dev_cards_at_turn_start=dev_cards_at_turn_start,
+            hand_tracker=tracker,
         )
 
     # ── Robber placement ───────────────────────────────────────────────────────
@@ -286,3 +349,142 @@ class MCTSAgent(BaseAgent):
             return production
 
         return max(valid_hexes, key=opponent_production)
+
+    # ── Discard (rolling 7 / Knight) ──────────────────────────────────────────
+
+    def choose_discard(self, state, color, discard_count):
+        """
+        Discard the resources we desire least (largest surplus relative to build goals).
+        Recomputes desires after each discard so the shrinking hand stays coherent.
+        """
+        import copy
+        from mcts.desire_tracker import compute_desires
+
+        cards = list(state.players[color].resource_cards)
+        discards = []
+
+        # Shallow-copy state once; we'll swap resource_counts each iteration
+        tmp_player = copy.copy(state.players[color])
+        tmp_state = copy.copy(state)
+        tmp_state.players = {**state.players, color: tmp_player}
+
+        for _ in range(discard_count):
+            counts: dict[int, int] = {}
+            for c in cards:
+                counts[c] = counts.get(c, 0) + 1
+            tmp_player.resource_cards = list(cards)  # resource_counts is computed from this
+
+            desires = compute_desires(tmp_state, color)
+            # Discard least-desired; tiebreak by largest count (shed most of excess)
+            worst = min(cards, key=lambda c: (desires.get(c, 0.0), -counts.get(c, 1)))
+            discards.append(worst)
+            cards.remove(worst)
+        return discards
+
+    # ── Steal target ──────────────────────────────────────────────────────────
+
+    def choose_steal_target(self, state, color, valid_victims):
+        """Steal from the opponent with the most resources."""
+        return max(valid_victims, key=lambda c: state.players[c].total_resources)
+
+    # ── Pre-roll action (Knight only) ─────────────────────────────────────────
+
+    def choose_trade(self, state: CatanState, color: int):
+        """Propose a player-to-player trade using TradeMCTS if beneficial."""
+        from trade_mcts.search import find_best_trade
+        from trade_mcts.hand_tracker import HandTracker
+
+        player = state.players[color]
+        if player.total_resources < 2:
+            return None
+        if not any(
+            p.total_resources > 0
+            for c, p in state.players.items() if c != color
+        ):
+            return None
+
+        tracker = HandTracker(observer_color=color, player_colors=state.player_colors)
+        for c, p in state.players.items():
+            tracker.observe_set_hand(c, p.resource_cards)
+
+        try:
+            return find_best_trade(
+                state=state,
+                perspective_color=color,
+                hand_tracker=tracker,
+                iterations=100,
+            )
+        except Exception:
+            return None
+
+    def respond_to_trade(self, state: CatanState, color: int, trade, proposer_color: int) -> bool:
+        """
+        Accept a proposed trade when it's genuinely good for us:
+          - we can cover what they're asking for
+          - the proposer isn't on the verge of winning
+          - we desire what we'd receive more than we'd miss what we give
+        """
+        from mcts.desire_tracker import compute_desires, compute_surplus
+
+        player = state.players[color]
+        counts = player.resource_counts
+
+        for res, cnt in trade.requesting.items():
+            if counts.get(res, 0) < cnt:
+                return False
+
+        if state.players[proposer_color].total_vp >= 8:
+            return False
+
+        # Use desire/surplus to evaluate: we want to receive desired resources
+        # and give away resources we have in surplus.
+        desires = compute_desires(state, color)
+        surplus = compute_surplus(state, color)
+
+        recv_score = sum(
+            desires.get(res, 0.0) * cnt for res, cnt in trade.offering.items()
+        )
+        give_score = sum(
+            surplus.get(res, 0.0) * cnt for res, cnt in trade.requesting.items()
+        )
+
+        # Accept if net benefit is positive: we're getting something we want
+        # and giving something we don't mind parting with.
+        return (recv_score + give_score) > 0.4
+
+    def choose_pre_roll_action(self, state, color):
+        """
+        Play a Knight before the dice roll if the robber is currently blocking
+        one of our tiles (it will cost us resources this roll).
+        """
+        player = state.players[color]
+        if int(DevCard.KNIGHT) not in player.dev_cards:
+            return PassTurn()
+
+        topo = state.topology
+        # Only play if robber is hurting us this turn
+        for cidx in topo.hex_to_corners.get(state.robber_hex, []):
+            if cidx in state.corner_buildings and state.corner_buildings[cidx][0] == color:
+                # Robber is on our tile — move it
+                valid_hexes = [h for h in topo.hex_positions if h != state.robber_hex]
+                target_hex = self.choose_robber_hex(state, color, valid_hexes)
+                victims = [
+                    owner for cidx2 in topo.hex_to_corners.get(target_hex, [])
+                    if cidx2 in state.corner_buildings
+                    for owner, _ in [state.corner_buildings[cidx2]]
+                    if owner != color and state.players[owner].total_resources > 0
+                ]
+                # deduplicate while preserving order
+                seen: set[int] = set()
+                unique_victims = []
+                for v in victims:
+                    if v not in seen:
+                        seen.add(v)
+                        unique_victims.append(v)
+                steal_from = (
+                    self.choose_steal_target(state, color, unique_victims)
+                    if unique_victims else None
+                )
+                return PlayKnight(target_hex, steal_from)
+
+        return PassTurn()

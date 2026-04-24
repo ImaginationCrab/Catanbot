@@ -53,6 +53,7 @@ from mcts.actions import (
     PlayRoadBuilding,
     PlayYearOfPlenty,
 )
+from mcts.desire_tracker import compute_desires, compute_surplus
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -132,40 +133,72 @@ def _max_opponent_road(state: CatanState, color: int) -> int:
     )
 
 
-def _road_opens_settlement_spot(
-    state: CatanState, color: int, new_edge: int
-) -> tuple[bool, float]:
-    """
-    Returns (opens_new_spot, best_production_of_new_spots).
+_ROAD_DECAY = 0.82   # settlement value discount per extra road needed beyond the one being built
+_MAX_ROAD_LOOKAHEAD = 5  # max extra roads to consider in the BFS
 
-    A settlement spot is "new" if it becomes reachable via roads (including
-    new_edge) but wasn't reachable before.
+
+def _best_settlement_value_reachable(
+    state: CatanState,
+    color: int,
+    seed_corners: set,
+) -> float:
     """
+    BFS from seed_corners outward through unbuilt edges.
+
+    seed_corners should contain only corners that the candidate road *newly*
+    opens — corners not already reachable via the player's existing network.
+    Every hop costs depth+1 (one extra road needed).  Opponent buildings and
+    roads block traversal.
+
+    Returns the best (spot_value * _ROAD_DECAY^depth) over all reachable
+    valid settlement spots.
+    """
+    from collections import deque
+
     topo = state.topology
     occupied = set(state.corner_buildings.keys())
-    current_roads = set(state.get_roads_for_player(color))
+    opponent_corners = {
+        c for c, (owner, _) in state.corner_buildings.items() if owner != color
+    }
+    opp_road_edges = {e for e, o in state.edge_roads.items() if o != color}
+    produces = _player_produces(state, color)
 
-    def reachable_corners(roads: set[int]) -> set[int]:
-        corners: set[int] = set()
-        for eidx in roads:
-            for cidx in topo.edge_to_corners.get(eidx, []):
-                corners.add(cidx)
-        return corners
-
-    def is_valid_spot(cidx: int) -> bool:
+    def can_settle(cidx: int) -> bool:
         if cidx in occupied:
             return False
         return not any(adj in occupied for adj in topo.get_adjacent_corners(cidx))
 
-    before = {c for c in reachable_corners(current_roads) if is_valid_spot(c)}
-    after = {c for c in reachable_corners(current_roads | {new_edge}) if is_valid_spot(c)}
+    def spot_value(cidx: int) -> float:
+        prod = _corner_production(state, cidx)
+        resources = _corner_resources(state, cidx)
+        new_res = len(resources - produces)
+        port_bonus = 0.10 if cidx in getattr(topo, 'corner_ports', {}) else 0.0
+        return prod + new_res * 0.08 + port_bonus
 
-    new_spots = after - before
-    if not new_spots:
-        return False, 0.0
+    best = 0.0
+    visited: set = set(seed_corners)
+    queue: deque = deque((c, 0) for c in seed_corners if c not in opponent_corners)
 
-    best_prod = max(_corner_production(state, c) for c in new_spots)
-    return True, best_prod
+    while queue:
+        cidx, depth = queue.popleft()
+
+        if can_settle(cidx):
+            best = max(best, spot_value(cidx) * (_ROAD_DECAY ** depth))
+
+        if depth >= _MAX_ROAD_LOOKAHEAD:
+            continue
+
+        for eidx in topo.corner_to_edges.get(cidx, []):
+            if eidx in opp_road_edges:
+                continue
+            next_depth = depth + 1  # every hop costs one additional road
+            for next_c in topo.edge_to_corners.get(eidx, []):
+                if next_c in visited or next_c in opponent_corners:
+                    continue
+                visited.add(next_c)
+                queue.append((next_c, next_depth))
+
+    return best
 
 
 # ─── Main class ──────────────────────────────────────────────────────────────
@@ -283,28 +316,53 @@ class ActionHeuristic:
 
     def _score_road(self, state: CatanState, action: BuildRoad, color: int) -> float:
         """
-        Road value = whether it opens a new settlement spot, and how good that
-        spot is.  A road that opens nothing is low value.
+        Road value = best discounted settlement value reachable through this road.
 
-        Extra bonus if building this road makes us competitive for Longest Road.
+        Seeds the BFS only from corners that the new road *newly* opens — corners
+        not already reachable via the player's existing buildings and roads.  This
+        ensures the score reflects the incremental value of the candidate road, not
+        the value of the player's entire existing network.
+
+        Roads toward dead-end zones score near zero; roads pointing at high-value
+        open corners score highest.
         """
-        opens, best_prod = _road_opens_settlement_spot(state, color, action.edge_idx)
+        topo = state.topology
 
-        if opens:
-            prod_score = min(best_prod / self._MAX_PRODUCTION, 1.0)
-            base = 0.35 + prod_score * 0.35
+        # Corners already reachable via existing buildings + roads
+        existing_frontier: set[int] = set()
+        for cidx, (owner, _) in state.corner_buildings.items():
+            if owner == color:
+                existing_frontier.add(cidx)
+        for eidx in state.get_roads_for_player(color):
+            for c in topo.edge_to_corners.get(eidx, []):
+                existing_frontier.add(c)
+
+        opponent_corners = {
+            c for c, (owner, _) in state.corner_buildings.items() if owner != color
+        }
+        edge_endpoints = set(topo.edge_to_corners.get(action.edge_idx, []))
+        seed_corners = {
+            c for c in edge_endpoints
+            if c not in existing_frontier and c not in opponent_corners
+        }
+
+        if not seed_corners:
+            # Road doesn't extend the frontier (both endpoints already reachable)
+            best_value = 0.0
         else:
-            # Road extends network but reaches no new spot — low value
-            base = 0.12
+            best_value = _best_settlement_value_reachable(state, color, seed_corners)
+
+        # Normalize against a realistic high value (0.45 prod + 0.24 diversity + 0.10 port)
+        value_score = min(best_value / 0.60, 1.0)
+        base = 0.20 + value_score * 0.50 if best_value > 0.02 else 0.05
 
         # Longest Road proximity bonus
         my_road = _longest_road_length(state, color)
         max_opp_road = _max_opponent_road(state, color)
-        longest_road_award = 5  # minimum to claim
-        target = max(longest_road_award, max_opp_road + 1)
+        target = max(5, max_opp_road + 1)
         gap = target - my_road
         if gap <= 2:
-            base += 0.15  # close to claiming the award
+            base += 0.15
         elif gap <= 4:
             base += 0.05
 
@@ -350,31 +408,26 @@ class ActionHeuristic:
         could_build_before = _can_build_something_valuable(hand)
         can_build_after = _can_build_something_valuable(hand_after)
 
-        # Trade ratio: fewer cards given = more efficient
-        ratio_score = {2: 0.85, 3: 0.65, 4: 0.45}.get(action.give_count, 0.45)
-
-        if can_build_after and not could_build_before:
-            # This trade unlocks an immediate build — strong signal
-            enablement_bonus = 0.35
-        elif can_build_after:
-            # Could already build, trade changes what we can build
-            enablement_bonus = 0.10
-        else:
-            # Trade doesn't enable any valuable build
-            # Penalise: we're just cycling cards without purpose this turn
-            enablement_bonus = -0.15
-
-        # Resource diversity bonus: receiving something we don't produce
-        produces = _player_produces(state, color)
-        diversity_bonus = 0.08 if action.receive_resource not in produces else 0.0
-
-        # Over-hand penalty: trading down from >7 cards is intrinsically good
-        # (avoids robber discard on the next 7 roll)
+        # Over-hand relief: trading when hand > 7 avoids discard on next 7 roll
         hand_size = sum(hand.values())
-        discard_relief = 0.08 if hand_size > 7 else 0.0
+        discard_relief = hand_size > 7
 
-        score = ratio_score + enablement_bonus + diversity_bonus + discard_relief
-        return max(0.05, min(1.0, score))
+        if not could_build_before and can_build_after:
+            # Genuine unlock: this specific trade makes a new build possible.
+            # Rank among enabling trades by how well they match our desires:
+            # prefer receiving what we need most, giving what we have most surplus of.
+            ratio_score = {2: 0.85, 3: 0.65, 4: 0.45}.get(action.give_count, 0.45)
+            desires = compute_desires(state, color)
+            surplus = compute_surplus(state, color)
+            desire_bonus = desires.get(action.receive_resource, 0.0) * 0.12
+            surplus_bonus = surplus.get(action.give_resource, 0.0) * 0.08
+            score = ratio_score + 0.35 + desire_bonus + surplus_bonus + (0.08 if discard_relief else 0.0)
+            return max(0.05, min(1.0, score))
+
+        # All other cases: either already able to build (BUILD, don't trade) or
+        # the trade doesn't move toward any build (pure resource cycling).
+        # Only valid reason to trade anyway is reducing a dangerous hand.
+        return 0.10 if discard_relief else 0.02
 
     def _score_knight(self, state: CatanState, action: PlayKnight, color: int) -> float:
         """
@@ -385,6 +438,15 @@ class ActionHeuristic:
           4. Proximity to Largest Army
         """
         topo = state.topology
+        target_hex = action.target_hex
+
+        # Hard veto: never place robber on a hex where we have buildings
+        own_building_on_target = any(
+            state.corner_buildings.get(cidx, (None,))[0] == color
+            for cidx in topo.hex_to_corners.get(target_hex, [])
+        )
+        if own_building_on_target:
+            return 0.001  # effectively never chosen
 
         # Relief: are we currently blocked by the robber?
         our_hexes = {
@@ -396,7 +458,6 @@ class ActionHeuristic:
         relief_bonus = 0.20 if robber_blocking_us else 0.0
 
         # Denial: how much production does the target hex give to opponents?
-        target_hex = action.target_hex
         opp_prod_on_target = sum(
             DICE_PROB.get(topo.hex_dice_numbers.get(target_hex, 0), 0)
             for cidx in topo.hex_to_corners.get(target_hex, [])
@@ -496,45 +557,71 @@ class ActionHeuristic:
         self, state: CatanState, action: PlayRoadBuilding, color: int
     ) -> float:
         """
-        Free road value = average of both roads.  Free roads are always better
-        than paid ones, so get a base uplift.
+        Free road value = average settlement-value score of both roads.
+        Seeds each road's BFS only from corners it newly opens, updating the
+        frontier after the first road so the second road is evaluated correctly.
         """
-        edges = [action.edge1]
-        if action.edge2 >= 0:
-            edges.append(action.edge2)
+        topo = state.topology
+        opponent_corners = {
+            c for c, (owner, _) in state.corner_buildings.items() if owner != color
+        }
 
-        # Score each road individually, then take the mean
+        # Base existing frontier
+        frontier: set[int] = set()
+        for cidx, (owner, _) in state.corner_buildings.items():
+            if owner == color:
+                frontier.add(cidx)
+        for eidx in state.get_roads_for_player(color):
+            for c in topo.edge_to_corners.get(eidx, []):
+                frontier.add(c)
+
+        edges = [action.edge1] + ([action.edge2] if action.edge2 >= 0 else [])
         road_scores = []
         for edge in edges:
-            opens, best_prod = _road_opens_settlement_spot(state, color, edge)
-            if opens:
-                road_scores.append(0.35 + min(best_prod / self._MAX_PRODUCTION, 1.0) * 0.35)
+            edge_endpoints = set(topo.edge_to_corners.get(edge, []))
+            seed_corners = {
+                c for c in edge_endpoints
+                if c not in frontier and c not in opponent_corners
+            }
+            if not seed_corners:
+                road_scores.append(0.05)
             else:
-                road_scores.append(0.15)
+                best_value = _best_settlement_value_reachable(state, color, seed_corners)
+                value_score = min(best_value / 0.60, 1.0)
+                road_scores.append(0.20 + value_score * 0.50 if best_value > 0.02 else 0.10)
+            # Extend frontier for the next road in this card play
+            frontier |= edge_endpoints
 
         avg = sum(road_scores) / len(road_scores)
 
-        # Longest Road proximity (same as BuildRoad)
         my_road = _longest_road_length(state, color)
         max_opp_road = _max_opponent_road(state, color)
         target = max(5, max_opp_road + 1)
         gap = target - my_road
         lr_bonus = 0.15 if gap <= 2 else (0.07 if gap <= 4 else 0.0)
 
-        # Free = always has an uplift over paid roads
         return min(avg + 0.15 + lr_bonus, 0.95)
 
     def _score_pass(self, state: CatanState, color: int) -> float:
         """
         PassTurn is valid but generally the lowest-priority action.
 
-        It gets a slightly higher score when the player truly has nothing
-        productive to do (no resources, can't build, no dev cards worth
-        playing) — in that case passing is correct and we shouldn't waste
-        MCTS budget on exploring other actions.
+        Hard penalty when hand > 7: ending the turn with 8+ cards means any
+        7 roll next turn forces a discard at the opponent's benefit.  In that
+        case the bot should always prefer a bank trade (even a suboptimal one)
+        over passing.
+
+        When the player truly has nothing productive to do (no resources,
+        can't build, no dev cards) passing is correct and scores high so MCTS
+        doesn't waste budget exploring fruitless action branches.
         """
         player = state.players[color]
         hand = player.resource_counts
+        hand_size = sum(hand.values())
+
+        if hand_size > 7:
+            return 0.01  # never end turn with 8+ cards voluntarily
+
         has_anything = (
             _can_build_something_valuable(hand)
             or _can_build_road(hand)

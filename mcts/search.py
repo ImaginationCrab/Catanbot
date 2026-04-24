@@ -131,6 +131,7 @@ class CatanMCTS:
         exploration_constant: float = 1.4,
         opponent_rounds: int = 1,
         dev_card_played_this_turn: bool = False,
+        dev_cards_at_turn_start: Optional[list] = None,
         dirichlet_alpha: float = 0.3,
         dirichlet_weight: float = 0.25,
         hand_tracker: Optional[HandTracker] = None,
@@ -140,10 +141,12 @@ class CatanMCTS:
         self.exploration_constant = exploration_constant
         self.opponent_rounds = opponent_rounds
         self.dev_card_played_this_turn = dev_card_played_this_turn
+        self.dev_cards_at_turn_start = dev_cards_at_turn_start
         self.dirichlet_alpha = dirichlet_alpha
         self.dirichlet_weight = dirichlet_weight
 
         self._heuristic = ActionHeuristic(hand_tracker=hand_tracker)
+        self._hand_tracker = hand_tracker
         self.root = MCTSNode(state=state, action=None, parent=None, prior=1.0)
 
     # ─── Public API ──────────────────────────────────────────────────────────
@@ -265,6 +268,8 @@ class CatanMCTS:
             self.root.state,
             self.color,
             dev_card_played_this_turn=self.dev_card_played_this_turn,
+            dev_cards_at_turn_start=self.dev_cards_at_turn_start,
+            hand_tracker=self._hand_tracker,
         )
         if not actions:
             return
@@ -349,6 +354,7 @@ def find_best_action(
     opponent_rounds: int = 1,
     exploration_constant: float = 1.4,
     dev_card_played_this_turn: bool = False,
+    dev_cards_at_turn_start: Optional[list] = None,
     hand_tracker: Optional[HandTracker] = None,
     verbose: bool = False,
 ) -> Action:
@@ -380,6 +386,7 @@ def find_best_action(
         exploration_constant=exploration_constant,
         opponent_rounds=opponent_rounds,
         dev_card_played_this_turn=dev_card_played_this_turn,
+        dev_cards_at_turn_start=dev_cards_at_turn_start,
         hand_tracker=hand_tracker,
     )
     best = mcts.search(iterations=iterations, time_limit=time_limit)

@@ -285,23 +285,17 @@ class CatanState:
                 self.corner_buildings[cidx] = (data['owner'], data['buildingType'])
 
                 # Update port access for the building owner
-                if cidx in self.topology.corner_ports:
-                    port_type, ratio, resource = self.topology.corner_ports[cidx]
-                    owner = data['owner']
-                    if owner in self.players:
-                        if resource is not None:
-                            # Specific resource port
-                            current = self.players[owner].bank_trade_ratios.get(
-                                resource.value if isinstance(resource, Resource) else resource, 4
-                            )
-                            res_key = resource.value if isinstance(resource, Resource) else resource
-                            if ratio < current:
-                                self.players[owner].bank_trade_ratios[res_key] = ratio
-                        else:
-                            for r in Resource:
-                                current = self.players[owner].bank_trade_ratios.get(r.value, 4)
-                                if ratio < current:
-                                    self.players[owner].bank_trade_ratios[r.value] = ratio
+                owner = data['owner']
+                if owner in self.players and cidx in self.topology.corner_ports:
+                    _, ratio, resource = self.topology.corner_ports[cidx]
+                    if resource is not None:
+                        res_key = int(resource)
+                        if ratio < self.players[owner].bank_trade_ratios.get(res_key, 4):
+                            self.players[owner].bank_trade_ratios[res_key] = ratio
+                    else:
+                        for r in Resource:
+                            if ratio < self.players[owner].bank_trade_ratios.get(r.value, 4):
+                                self.players[owner].bank_trade_ratios[r.value] = ratio
 
         for edge_str, data in map_delta.get('tileEdgeStates', {}).items():
             eidx = int(edge_str)
